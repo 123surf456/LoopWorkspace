@@ -1,0 +1,79 @@
+name: Overnight Loop retry 80
+'on':
+  schedule:
+    - cron: '4,34 7-13 23 12 *'
+    - cron: '0 14 23 12 *'
+permissions:
+  actions: write
+  checks: read
+concurrency:
+  group: overnight-loop-80
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.repository == '123surf456/LoopWorkspace'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Retry only a hosted runner allocation failure
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import datetime as dt, json, os, subprocess
+          root = 'repos/123surf456/LoopWorkspace/'
+          target = 51266710053
+          workflow = 109974306
+          sha = '722093680fd131694dd5d40040c08acbf1f9dbd5'
+          def api(path, method='GET'):
+              data = subprocess.check_output(['gh','api','--method',method,root+path], timeout=30)
+              return json.loads(data) if data.strip() else None
+          def report(message):
+              print(message)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as out:
+                  print(message, '[View Loop #80](https://github.com/123surf456/LoopWorkspace/actions/runs/51266710053)',file=out)
+          def finish(message):
+              report(message)
+              api('actions/workflows/overnight-loop-80.yml/disable','PUT')
+              raise SystemExit
+          def clock():
+              return dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d%H%M')
+          def check_time():
+              if not '202612230700' <= clock() < '202612231400':
+                  finish('Retry window closed. No further retries.')
+          check_time()
+          path = f'actions/runs/{target}'
+          run = api(path)
+          if (run['head_sha'],run['workflow_id'],run['head_branch'],run['event']) != (sha,workflow,'main','workflow_dispatch'):
+              finish('Unexpected run identity. Stopping.')
+          if run['conclusion'] == 'success':
+              finish('Loop #80 succeeded. Stopping.')
+          if run['status'] != 'completed':
+              report('Already queued or running. No retry.')
+              raise SystemExit
+          if run['conclusion'] != 'failure':
+              finish('Build stopped or cancelled. No retry.')
+          jobs = api(path+'/jobs?filter=latest&per_page=100')['jobs']
+          bad = [j for j in jobs if j['conclusion'] not in ('success','skipped')]
+          if len(bad)!=1 or bad[0]['name'] not in ('Check certificates / Validate / Fastlane','Check certificates / Certificates','Build'):
+              finish('Different failure. Review manually.')
+          job = bad[0]
+          if job.get('runner_id') or job.get('steps') or 'xcode-27' not in job['labels']:
+              finish('Job started or runner changed. Review manually.')
+          check = int(job['check_run_url'].rstrip('/').split('/')[-1])
+          annotations = api(f'check-runs/{check}/annotations?per_page=100')
+          if not any('not acquired by runner of type hosted' in a['message'].lower() for a in annotations):
+              finish('No confirmed hosted runner failure. Review manually.')
+          builds = api('actions/runs?branch=main&per_page=100')['workflow_runs']
+          for b in builds:
+              if b['id']==target or 'build_loop' not in b['path']:
+                  continue
+              if b['status']!='completed' or b['created_at']>run['created_at'] or (b['conclusion']=='success' and b['updated_at']>=run['created_at']):
+                  finish('Another build is active, newer, or succeeded. Yielding to it.')
+          fresh = api(path)
+          if fresh['status']!='completed' or fresh['conclusion']!='failure' or fresh['run_attempt']!=run['run_attempt']:
+              report('Run changed. No retry.')
+              raise SystemExit
+          check_time()
+          api("actions/jobs/%d/rerun" % job['id'],'POST')
+          report('Requested retry of the unassigned job and its dependent jobs.')
